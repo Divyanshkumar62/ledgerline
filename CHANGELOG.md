@@ -9,6 +9,9 @@
 ### Changed
 - `AccountResponse` gains `stripeCount` and `parentAccountId`; `CreateAccountRequest` gains the optional `stripeCount`.
 
+### Fixed
+- `POST /admin/accounts/{id}/book-missing-posting` on a drifted striped parent returned 500 (the V7 trigger rejected the posting). It now returns 400 and points to `rebuild-balance`, the correct repair: a parent holds no postings, so its true balance is 0.
+
 ## [0.1.0] — 2026-10-20
 
 First complete release of the v0.1 scope ([documentation](docs/README.md)).

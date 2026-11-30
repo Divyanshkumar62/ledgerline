@@ -532,6 +532,7 @@ A balance check (`balance + delta >= 0`) needs the one true balance, which no lo
 ### Proof
 * `StripedAccountStressTest`, for all three strategies: 500 concurrent credits into one 8-stripe account → Σ stripes = total credited, Σ sources = initial - credited, every stripe's cached balance = its postings, the parent has no postings and a 0 cached balance, every stripe received load, audit clean, zero `40P01`.
 * Idempotent retry replays the same entry on the same stripe.
+* `StripedAccountApiTest`: a drifted parent (cache corrupted in SQL) cannot be repaired with `book-missing-posting` (400, which would post onto the parent); `rebuild-balance` resets it to 0 and the summed balance is unaffected.
 * `StripeRouterTest`: determinism per reference, spread of 8,000 keys over 8 stripes within +/-15% of even, debit rejection, direct-stripe rejection, frozen parent, one stripe per parent per transfer.
 * `StripedAccountApiTest`: summed balance, merged statement with correct running balances, 400s.
 * Mutation checks: (a) router disabled → 6 of 12 tests fail; (b) receive-only check removed → 2 fail; (c) statement not merged → 1 fails; (d) trigger removed → the bypass test fails.
