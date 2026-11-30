@@ -2,6 +2,8 @@ package com.ledgerline.integration;
 
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.web.servlet.MvcResult;
 
 import java.util.List;
@@ -14,6 +16,9 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 
 /** ADR-014 over HTTP: creating a striped account, paying into it, reading it back, and the rejections. */
 class StripedAccountApiTest extends ApiTest {
+
+    @Autowired
+    private JdbcTemplate jdbc;
 
     private UUID createStriped(Credentials owner, int stripes) throws Exception {
         MvcResult result = postJson("/api/v1/accounts", owner.bearer(), null,
@@ -91,5 +96,25 @@ class StripedAccountApiTest extends ApiTest {
         postJson("/api/v1/accounts", client.bearer(), null,
                 "{\"type\":\"ASSET\",\"currency\":\"USD\",\"disallowNegativeBalance\":false,\"stripeCount\":-1}")
                 .andExpect(status().isBadRequest());
+    }
+
+    @Test
+    @DisplayName("Drifted striped parent: book-missing-posting → 400 (parents hold no postings); rebuild-balance resets it to 0")
+    void driftedParentIsRepairedByRebuildNotByBooking() throws Exception {
+        Credentials client = newClient();
+        UUID source = fundedAccountViaApi(client, "USD", 10_000);
+        UUID sink = createStriped(client, 4);
+        postJson("/api/v1/transfers", client.bearer(), "fee-" + UUID.randomUUID(), transferJson(source, sink, 300, "USD"))
+                .andExpect(status().isCreated());
+        jdbc.update("UPDATE accounts SET balance = balance + 777 WHERE id = ?", sink); // corrupt the parent's cache
+
+        postJson("/api/v1/admin/accounts/" + sink + "/book-missing-posting", ADMIN, null, reason("ops ticket 1"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.detail").value(org.hamcrest.Matchers.containsString("rebuild-balance")));
+
+        postJson("/api/v1/admin/accounts/" + sink + "/rebuild-balance", ADMIN, null, reason("ops ticket 1"))
+                .andExpect(status().isOk());
+        assertThat(jdbc.queryForObject("SELECT balance FROM accounts WHERE id = ?", Long.class, sink)).isZero();
+        getAs("/api/v1/accounts/" + sink, client.bearer()).andExpect(jsonPath("$.balance").value(300));
     }
 }

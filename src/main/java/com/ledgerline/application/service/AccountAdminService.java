@@ -101,6 +101,12 @@ public class AccountAdminService {
             Map<UUID, Account> locked = lock(List.of(accountId, adjustmentId));
             Account account = locked.get(accountId);
             Account adjustment = locked.get(adjustmentId);
+            if (account.isStriped()) {
+                // ADR-014: a parent holds no postings by design (V7 trigger), so its true balance is 0 and the cache is
+                // what is wrong. Without this check the trigger rejects the booking and the admin gets a 500.
+                throw new InvalidRequestException("Account " + accountId
+                        + " is striped and holds no postings; repair a drifted parent with rebuild-balance");
+            }
 
             long fromPostings = postingRepository.computeProjectedBalance(accountId, account.getType().getNormalBalance());
             long missing = Math.subtractExact(account.getBalance(), fromPostings);
