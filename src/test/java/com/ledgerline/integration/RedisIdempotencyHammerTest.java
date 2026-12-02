@@ -9,6 +9,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.testcontainers.service.connection.ServiceConnection;
 import org.springframework.jdbc.core.JdbcTemplate;
+import io.micrometer.core.instrument.MeterRegistry;
 import org.testcontainers.containers.GenericContainer;
 
 import java.util.Queue;
@@ -20,7 +21,9 @@ import static org.assertj.core.api.Assertions.assertThat;
         "ledgerline.idempotency.redis.enabled=true",
         "ledgerline.idempotency.redis.completed-ttl=86400s",
         "ledgerline.idempotency.redis.inflight-lease-ttl=10s",
-        "ledgerline.idempotency.redis.poll-interval-ms=10ms"
+        "ledgerline.idempotency.redis.poll-interval-ms=10ms",
+        // Generous here (Docker VM jitter on a laptop); RedisOutageTest keeps the production 50 ms.
+        "spring.data.redis.timeout=1000ms"
 })
 class RedisIdempotencyHammerTest extends PostgresIntegrationTest {
 
@@ -31,6 +34,13 @@ class RedisIdempotencyHammerTest extends PostgresIntegrationTest {
     @Autowired
     private JdbcTemplate jdbcTemplate;
 
+    @Autowired
+    private MeterRegistry meters;
+
+    private double fastPathHits() {
+        return meters.counter("ledger.idempotency.fastpath.hits").count();
+    }
+
     @Test
     @DisplayName("500 concurrent duplicates with Redis fast path → exactly 1 journal entry, 499 replays")
     void hammer_500DuplicatesAbsorbedWithRedis() throws Exception {
@@ -39,6 +49,7 @@ class RedisIdempotencyHammerTest extends PostgresIntegrationTest {
         Account target = newAccount(client);
         TransferRequest request = transfer(source.getId(), target.getId(), 2_500L);
         Queue<TransferOutcome> outcomes = new ConcurrentLinkedQueue<>();
+        double hitsBefore = fastPathHits();
 
         Outcomes run = runConcurrently(POOL_SIZE, 500, i -> outcomes.add(transferService.executeIdempotent(client, "k-fast-1", request)));
 
@@ -51,6 +62,7 @@ class RedisIdempotencyHammerTest extends PostgresIntegrationTest {
         assertThat(jdbcTemplate.queryForObject(
                 "SELECT COUNT(*) FROM journal_entries WHERE idempotency_reference = ?", Integer.class, client + ":k-fast-1"))
                 .isEqualTo(1);
+        assertThat(fastPathHits() - hitsBefore).as("replays served by Redis, not only by the DB").isPositive();
         assertThat(balanceOf(source.getId())).isEqualTo(1_000_000L - 2_500L);
         assertThat(balanceOf(target.getId())).isEqualTo(2_500L);
         assertBalanceMatchesPostings(source.getId());
@@ -68,8 +80,10 @@ class RedisIdempotencyHammerTest extends PostgresIntegrationTest {
         TransferOutcome first = transferService.executeIdempotent(client, "k-serial", request);
         assertThat(first.replayed()).isFalse();
 
+        double hitsBefore = fastPathHits();
         TransferOutcome second = transferService.executeIdempotent(client, "k-serial", request);
         assertThat(second.replayed()).isTrue();
+        assertThat(fastPathHits() - hitsBefore).as("served by the Redis fast path").isEqualTo(1.0);
         assertThat(second.response().journalEntryId()).isEqualTo(first.response().journalEntryId());
 
         // Verify still exactly 1 journal entry

@@ -19,6 +19,7 @@ import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.ValueOperations;
 
 import java.time.Duration;
+import org.springframework.data.redis.core.script.RedisScript;
 import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
@@ -27,6 +28,7 @@ import java.util.UUID;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.startsWith;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -117,22 +119,24 @@ class RedisIdempotencyFastPathTest {
     @Test
     @DisplayName("acquireLease acquires in-flight lock when absent")
     void acquireLease_success() {
-        when(valueOps.setIfAbsent(eq("idempotency:inflight:client-1:k-100"), eq(hash), any(Duration.class)))
+        when(valueOps.setIfAbsent(eq("idempotency:inflight:client-1:k-100"), startsWith(hash + "|"), any(Duration.class)))
                 .thenReturn(true);
 
         IdempotencyFastPath.Lease lease = fastPath.acquireLease(client, key, hash);
 
         assertThat(lease.acquired()).isTrue();
         lease.close();
-        verify(redisTemplate).delete("idempotency:inflight:client-1:k-100");
+        // owner-checked release (compare-and-delete script), never a blind DEL
+        verify(redisTemplate).execute(any(RedisScript.class), eq(List.of("idempotency:inflight:client-1:k-100")), startsWith(hash + "|"));
+        verify(redisTemplate, never()).delete("idempotency:inflight:client-1:k-100");
     }
 
     @Test
     @DisplayName("acquireLease throws IdempotencyKeyReusedException if lease held by different hash")
     void acquireLease_hashMismatch() {
-        when(valueOps.setIfAbsent(eq("idempotency:inflight:client-1:k-100"), eq(hash), any(Duration.class)))
+        when(valueOps.setIfAbsent(eq("idempotency:inflight:client-1:k-100"), startsWith(hash + "|"), any(Duration.class)))
                 .thenReturn(false);
-        when(valueOps.get("idempotency:inflight:client-1:k-100")).thenReturn("another-hash");
+        when(valueOps.get("idempotency:inflight:client-1:k-100")).thenReturn("another-hash|some-token");
 
         assertThatThrownBy(() -> fastPath.acquireLease(client, key, hash))
                 .isInstanceOf(IdempotencyKeyReusedException.class);
@@ -141,9 +145,9 @@ class RedisIdempotencyFastPathTest {
     @Test
     @DisplayName("acquireLease returns bypassed lease when lease held by same hash")
     void acquireLease_sameHashHeld() {
-        when(valueOps.setIfAbsent(eq("idempotency:inflight:client-1:k-100"), eq(hash), any(Duration.class)))
+        when(valueOps.setIfAbsent(eq("idempotency:inflight:client-1:k-100"), startsWith(hash + "|"), any(Duration.class)))
                 .thenReturn(false);
-        when(valueOps.get("idempotency:inflight:client-1:k-100")).thenReturn(hash);
+        when(valueOps.get("idempotency:inflight:client-1:k-100")).thenReturn(hash + "|other-request-token");
 
         IdempotencyFastPath.Lease lease = fastPath.acquireLease(client, key, hash);
 
@@ -153,13 +157,13 @@ class RedisIdempotencyFastPathTest {
     }
 
     @Test
-    @DisplayName("complete writes cached payload and deletes in-flight lease")
+    @DisplayName("complete writes cached payload and leaves the in-flight lease to its owner")
     void complete_writesPayloadAndDeletesLease() {
         TransferResponse response = sampleResponse();
 
         fastPath.complete(client, key, hash, response);
 
         verify(valueOps).set(eq("idempotency:completed:client-1:k-100"), any(String.class), eq(Duration.ofHours(24)));
-        verify(redisTemplate).delete("idempotency:inflight:client-1:k-100");
+        verify(redisTemplate, never()).delete("idempotency:inflight:client-1:k-100");
     }
 }
