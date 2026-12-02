@@ -10,6 +10,9 @@
 - `AccountResponse` gains `stripeCount` and `parentAccountId`; `CreateAccountRequest` gains the optional `stripeCount`.
 
 ### Fixed
+- Redis in-flight leases (ADR-015) are released only by their holder (per-request token + atomic compare-and-delete); a request whose lease expired can no longer delete a later request's lease. `complete()` no longer deletes the lease.
+- Redis idempotency fast path (ADR-015) now **defaults to off** (it shipped on) and uses a 50 ms command timeout (was 2 s), so a hung Redis costs milliseconds before the DB fallback instead of seconds. `docker-compose.yml` enables it explicitly.
+- Redis tests now prove the fast path is actually used (they passed even with Redis bypassed), and the new `RedisOutageTest` kills Redis mid-stampede: still exactly one ledger effect, no failures.
 - `POST /admin/accounts/{id}/book-missing-posting` on a drifted striped parent returned 500 (the V7 trigger rejected the posting). It now returns 400 and points to `rebuild-balance`, the correct repair: a parent holds no postings, so its true balance is 0.
 
 ## [0.1.0] — 2026-10-20

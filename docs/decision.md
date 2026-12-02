@@ -560,7 +560,7 @@ Implement an optional Redis-backed fast path (`RedisIdempotencyFastPath`) behind
    - If Redis is down, partitioned, or timing out, all operations gracefully fall back to the PostgreSQL transaction path with zero loss of correctness and zero duplicate ledger effects.
 2. **Completed Response Cache (`idempotency:completed:{clientId}:{key}`):**
    - Stores serialized response JSON and request SHA-256 fingerprint with a 24-hour TTL (`86400s`).
-   - Read-only replays are returned in sub-milliseconds without touching PostgreSQL or checking out connection pool threads.
+   - Replays are returned without opening a PostgreSQL transaction or checking out a pooled connection. (Replay latency has not been benchmarked yet; no number is claimed.)
    - Hash mismatches throw `IdempotencyKeyReusedException` (422) immediately from memory.
 3. **In-Flight Stampede Lease (`idempotency:inflight:{clientId}:{key}`):**
    - Short-lived atomic lock (`SET NX EX 10s`) acquired before beginning a transfer attempt.
@@ -569,14 +569,22 @@ Implement an optional Redis-backed fast path (`RedisIdempotencyFastPath`) behind
 4. **Resilience & Health Probe Isolation:**
    - Every Redis operation is wrapped in try-catch fallback blocks, incrementing `ledger.idempotency.fastpath.fallback`.
    - Redis health indicator is decoupled from Actuator application health (`management.health.redis.enabled=false`), ensuring Redis outages never mark the service unhealthy.
+5. **Off by default, fail fast (amended 2026-12-01):**
+   - `ledgerline.idempotency.redis.enabled` defaults to **false**; `docker-compose.yml` turns it on next to its Redis. The application never needs Redis to be correct, so it must not need Redis to start or to serve.
+   - Redis command timeout **50 ms**, connect timeout 100 ms (was 2 s). Each transfer makes up to three Redis calls; with a hung Redis a 2 s timeout cost up to ~6 s per transfer before the DB fallback.
 
 ### Consequences
 * Sub-millisecond replay latency for subsequent calls.
 * Shields PostgreSQL connection pools from retry storms.
-* Requires Redis infrastructure (provided in `docker-compose.yml` and Testcontainers).
+* Redis is optional infrastructure (enabled in `docker-compose.yml`, Testcontainers in tests); without it the DB path of ADR-006 is used unchanged.
+* **Known limits:**
+  * ~~Lease release is not owner-checked~~ **Fixed 2026-12-02:** each lease stores `requestHash|token` (token unique per acquisition) and is released only by its holder, through an atomic compare-and-delete script. `complete()` no longer touches the lease (it also runs for requests that never held it). A transaction that outlives its 10 s lease can therefore no longer delete a later request's lease.
+  * A concurrent request with a *different* payload under the same key gets 422 from the in-flight lease even if the original later rolls back; DB-only mode would have let it proceed after the rollback. Same-payload duplicates are never rejected on Redis's word.
 * If a Redis key expires after 24h, requests fall back to the persistent database idempotency record (retained 7 days per ADR-009).
 
 ### Proof
 * `RedisIdempotencyFastPathTest`: unit validation of completed cache hits, hash mismatch detection, in-flight lease lifecycle, and graceful Redis outage fallbacks.
-* `RedisIdempotencyHammerTest`: 500 concurrent duplicates with Redis enabled resulting in exactly 1 journal entry, 499 fast replays, and zero deadlocks.
+* `RedisIdempotencyHammerTest`: 500 concurrent duplicates with Redis enabled resulting in exactly 1 journal entry, 499 replays, and zero deadlocks. Both tests also assert the `ledger.idempotency.fastpath.hits` counter, so they fail if Redis is silently bypassed (mutation-checked: with the flag off both fail; before 2026-12-01 they passed either way).
+* `RedisLeaseOwnershipTest` (real Redis): lease A expires, B acquires the key, A releases late → B's lease is still there; B can release it. Mutation-checked: with the old blind `DEL`, the test fails.
+* `RedisOutageTest`: Redis container stopped by a worker in the middle of a 500-request duplicate stampede → exactly 1 journal entry, 0 failed requests, balances correct, fallback counter increased. Mutation-checked: with the DB claim disabled, the test fails, which shows the database, not Redis, is what guarantees a single effect.
 
