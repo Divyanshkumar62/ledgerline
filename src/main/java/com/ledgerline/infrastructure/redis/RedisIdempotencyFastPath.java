@@ -10,11 +10,14 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.stereotype.Component;
 
 import java.time.Duration;
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -28,6 +31,15 @@ public class RedisIdempotencyFastPath implements IdempotencyFastPath {
 
     private static final String COMPLETED_PREFIX = "idempotency:completed:";
     private static final String INFLIGHT_PREFIX = "idempotency:inflight:";
+
+    /**
+     * A lease value is {@code requestHash|token}; the token is unique per acquisition. Releasing deletes the key only
+     * if it still holds OUR token, atomically (check and delete in one Redis call). Without this, a request whose
+     * lease had expired could delete the lease a later request acquired on the same key.
+     */
+    private static final DefaultRedisScript<Long> RELEASE_IF_OWNER = new DefaultRedisScript<>(
+            "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end",
+            Long.class);
 
     private static final Lease BYPASSED_LEASE = new Lease() {
         @Override
@@ -53,7 +65,7 @@ public class RedisIdempotencyFastPath implements IdempotencyFastPath {
             Optional<StringRedisTemplate> redisTemplate,
             Optional<ObjectMapper> objectMapper,
             MeterRegistry meterRegistry,
-            @Value("${ledgerline.idempotency.redis.enabled:true}") boolean enabled,
+            @Value("${ledgerline.idempotency.redis.enabled:false}") boolean enabled,
             @Value("${ledgerline.idempotency.redis.completed-ttl:86400s}") Duration completedTtl,
             @Value("${ledgerline.idempotency.redis.inflight-lease-ttl:10s}") Duration inflightLeaseTtl,
             @Value("${ledgerline.idempotency.redis.poll-interval-ms:25ms}") Duration pollInterval) {
@@ -100,12 +112,14 @@ public class RedisIdempotencyFastPath implements IdempotencyFastPath {
         }
         try {
             String key = inflightKey(clientId, idempotencyKey);
-            Boolean success = redisTemplate.opsForValue().setIfAbsent(key, requestHash, inflightLeaseTtl);
+            String value = requestHash + "|" + UUID.randomUUID();
+            Boolean success = redisTemplate.opsForValue().setIfAbsent(key, value, inflightLeaseTtl);
             if (Boolean.TRUE.equals(success)) {
-                return new RedisLease(clientId, idempotencyKey);
+                return new RedisLease(key, value);
             }
             // Check if existing inflight key has mismatched hash
-            String existingHash = redisTemplate.opsForValue().get(key);
+            String existing = redisTemplate.opsForValue().get(key);
+            String existingHash = existing == null ? null : existing.split("\\|", 2)[0];
             if (existingHash != null && !Objects.equals(existingHash, requestHash)) {
                 log.warn("In-flight idempotency key conflict with mismatched hash: client={}, key={}", clientId, idempotencyKey);
                 throw new IdempotencyKeyReusedException(idempotencyKey);
@@ -162,24 +176,13 @@ public class RedisIdempotencyFastPath implements IdempotencyFastPath {
             String cKey = completedKey(clientId, idempotencyKey);
             String json = objectMapper.writeValueAsString(new CachedPayload(requestHash, response));
             redisTemplate.opsForValue().set(cKey, json, completedTtl);
-            releaseLease(clientId, idempotencyKey);
+            // The lease is not touched here: complete() also runs for requests that never held it. The owner's
+            // Lease.close() releases it (owner-checked) right after.
         } catch (JsonProcessingException e) {
             log.error("Failed to serialize TransferResponse for fast path: {}", e.getMessage());
         } catch (Exception e) {
             log.warn("Redis complete cache write failed: {}", e.getMessage());
             meterRegistry.counter("ledger.idempotency.fastpath.fallback").increment();
-        }
-    }
-
-    @Override
-    public void releaseLease(String clientId, String idempotencyKey) {
-        if (!enabled) {
-            return;
-        }
-        try {
-            redisTemplate.delete(inflightKey(clientId, idempotencyKey));
-        } catch (Exception e) {
-            log.warn("Redis lease release failed: {}", e.getMessage());
         }
     }
 
@@ -194,13 +197,13 @@ public class RedisIdempotencyFastPath implements IdempotencyFastPath {
     public record CachedPayload(String requestHash, TransferResponse response) {}
 
     private final class RedisLease implements Lease {
-        private final String clientId;
         private final String key;
+        private final String value;
         private final AtomicBoolean active = new AtomicBoolean(true);
 
-        private RedisLease(String clientId, String key) {
-            this.clientId = clientId;
+        private RedisLease(String key, String value) {
             this.key = key;
+            this.value = value;
         }
 
         @Override
@@ -211,7 +214,12 @@ public class RedisIdempotencyFastPath implements IdempotencyFastPath {
         @Override
         public void close() {
             if (active.compareAndSet(true, false)) {
-                releaseLease(clientId, key);
+                try {
+                    redisTemplate.execute(RELEASE_IF_OWNER, List.of(key), value);
+                } catch (Exception e) {
+                    // Harmless: the lease expires on its own (TTL), and correctness never depends on it.
+                    log.warn("Redis lease release failed: {}", e.getMessage());
+                }
             }
         }
     }

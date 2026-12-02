@@ -30,14 +30,11 @@ public interface IdempotencyFastPath {
     Optional<TransferResponse> pollForCompleted(String clientId, String idempotencyKey, String requestHash, Duration timeout);
 
     /**
-     * Caches the completed transfer response and releases any active in-flight lease.
+     * Caches the completed transfer response. Does not release the in-flight lease: only its holder may, through
+     * {@link Lease#close()}.
      */
     void complete(String clientId, String idempotencyKey, String requestHash, TransferResponse response);
 
-    /**
-     * Releases an in-flight lease without caching a completed response (e.g. on rollback or error).
-     */
-    void releaseLease(String clientId, String idempotencyKey);
 
     interface Lease extends AutoCloseable {
         boolean acquired();

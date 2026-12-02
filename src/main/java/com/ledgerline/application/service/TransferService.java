@@ -113,10 +113,6 @@ public class TransferService {
         @Override
         public void complete(String clientId, String idempotencyKey, String requestHash, TransferResponse response) {
         }
-
-        @Override
-        public void releaseLease(String clientId, String idempotencyKey) {
-        }
     };
 
     public TransferService(List<ConcurrencyStrategy> strategyList,
