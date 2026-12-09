@@ -3,10 +3,12 @@ package com.ledgerline.infrastructure.web;
 import com.ledgerline.application.dto.AccountResponse;
 import com.ledgerline.application.dto.AccountStatementResponse;
 import com.ledgerline.application.dto.CreateAccountRequest;
+import com.ledgerline.application.dto.SettlementMatchReport;
 import com.ledgerline.application.service.AccountService;
 import com.ledgerline.domain.model.ApiClient;
 import jakarta.validation.Valid;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -50,5 +52,15 @@ public class AccountController {
                                               @RequestParam(required = false) Long before,
                                               @RequestParam(defaultValue = "50") int limit) {
         return accountService.statement(id, client, before, limit);
+    }
+
+    /**
+     * Match a settlement file ({@code reference,amount_minor} lines) against the account's entries (ADR-016).
+     * Read-only. Example: curl -X POST -H 'Content-Type: text/csv' --data-binary @settlement.csv .../settlement-matches
+     */
+    @PostMapping(path = "/{id}/settlement-matches", consumes = {"text/csv", MediaType.TEXT_PLAIN_VALUE})
+    public SettlementMatchReport matchSettlement(@AuthenticationPrincipal ApiClient client, @PathVariable UUID id,
+                                                 @RequestBody String csv) {
+        return accountService.matchSettlement(id, client, csv);
     }
 }

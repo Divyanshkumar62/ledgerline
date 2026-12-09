@@ -6,7 +6,10 @@ import com.ledgerline.domain.repository.StatementRepository;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Repository;
 
+import java.util.Collection;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 
 /**
@@ -59,5 +62,26 @@ public class JdbcStatementRepository implements StatementRepository {
                         PostingDirection.valueOf(rs.getString("direction")), rs.getLong("amount"), rs.getString("currency"),
                         rs.getLong("signed"), rs.getLong("balance_after"), rs.getTimestamp("created_at").toInstant()),
                 normal, accounts, cursor, limit, normal, accounts, cursor, currentBalance);
+    }
+
+    @Override
+    public Map<String, Long> netAmountsByReference(List<UUID> accountIds, PostingDirection normalBalance, Collection<String> references) {
+        Map<String, Long> net = new HashMap<>();
+        // References are client-chosen text (commas, quotes...), so they go in as a real SQL array, never a literal.
+        // Uses the journal_entries(idempotency_reference) index, then the entry's postings.
+        jdbc.query("""
+                SELECT je.idempotency_reference AS ref,
+                       SUM(CASE WHEN p.direction = ? THEN p.amount ELSE -p.amount END) AS net
+                  FROM journal_entries je JOIN postings p ON p.journal_entry_id = je.id
+                 WHERE je.idempotency_reference = ANY (?) AND p.account_id = ANY (?::uuid[])
+                 GROUP BY je.idempotency_reference
+                """, ps -> {
+                    ps.setString(1, normalBalance.name());
+                    ps.setArray(2, ps.getConnection().createArrayOf("text", references.toArray()));
+                    ps.setString(3, JdbcStripeRepository.uuidArray(accountIds));
+                }, rs -> {
+                    net.put(rs.getString("ref"), rs.getLong("net"));
+                });
+        return net;
     }
 }

@@ -3,6 +3,7 @@ package com.ledgerline.application.service;
 import com.ledgerline.application.dto.AccountResponse;
 import com.ledgerline.application.dto.AccountStatementResponse;
 import com.ledgerline.application.dto.CreateAccountRequest;
+import com.ledgerline.application.dto.SettlementMatchReport;
 import com.ledgerline.domain.exception.AccountNotFoundException;
 import com.ledgerline.domain.exception.InvalidRequestException;
 import com.ledgerline.domain.model.Account;
@@ -19,6 +20,7 @@ import org.springframework.transaction.annotation.Transactional;
 import java.util.Currency;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.UUID;
 
 @Service
@@ -91,6 +93,30 @@ public class AccountService {
                 postingAccounts, account.getType().getNormalBalance(), balance, before, limit);
         Long next = lines.size() == limit ? lines.get(lines.size() - 1).seq() : null;
         return new AccountStatementResponse(id, account.getCurrency(), balance, lines, next);
+    }
+
+    /**
+     * Settlement matching (ADR-016), read-only: each file line is MATCHED (an entry with that reference moved exactly
+     * that amount on this account), AMOUNT_MISMATCH (the entry exists, the amount differs) or UNMATCHED (no entry).
+     * References are the account owner's Idempotency-Keys: a transfer stores {@code clientId:key}, and every account in
+     * a transfer belongs to the caller, so the owner's prefix finds all of them. A striped parent matches its stripes.
+     */
+    @Transactional(readOnly = true)
+    public SettlementMatchReport matchSettlement(UUID id, ApiClient caller, String csv) {
+        Account account = visibleAccount(id, caller);
+        List<SettlementCsv.Row> rows = SettlementCsv.parse(csv);
+        String prefix = account.getOwnerClientId() + ":";
+        List<UUID> postingAccounts = account.isStriped() ? stripeRepository.findStripeIds(id) : List.of(id);
+        Map<String, Long> ledger = statementRepository.netAmountsByReference(postingAccounts,
+                account.getType().getNormalBalance(), rows.stream().map(r -> prefix + r.reference()).toList());
+        List<SettlementMatchReport.Line> lines = rows.stream().map(r -> {
+            Long booked = ledger.get(prefix + r.reference());
+            SettlementMatchReport.Status status = booked == null ? SettlementMatchReport.Status.UNMATCHED
+                    : booked == r.amountMinor() ? SettlementMatchReport.Status.MATCHED
+                    : SettlementMatchReport.Status.AMOUNT_MISMATCH;
+            return new SettlementMatchReport.Line(r.line(), r.reference(), r.amountMinor(), booked, status);
+        }).toList();
+        return SettlementMatchReport.of(id, lines);
     }
 
     @Transactional(readOnly = true)
