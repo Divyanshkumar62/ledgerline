@@ -524,7 +524,7 @@ A balance check (`balance + delta >= 0`) needs the one true balance, which no lo
 
 ### Consequences
 * Reading a striped parent's balance costs O(N) rows (N is at most 64) instead of one.
-* **Debits from a striped account are not supported.** Sweeping a striped account (moving its total elsewhere) needs a design of its own: it must lock every stripe in canonical order. Out of scope, noted as future work.
+* **Debits from a striped account are not supported through `/transfers`.** Money leaves only through the sweep endpoint, which locks every stripe in canonical order (ADR-016, added 2026-12-07).
 * The stripe count is fixed at creation. Re-striping a live account would need a migration of postings, so it is not offered.
 * Striping helps only when contention is on the *receiving* row. A hot source gains nothing.
 * The router adds one indexed query per transfer (layout lookup). ponytail: cache layouts in memory if it ever shows in a profile; they never change after creation.
@@ -588,3 +588,44 @@ Implement an optional Redis-backed fast path (`RedisIdempotencyFastPath`) behind
 * `RedisLeaseOwnershipTest` (real Redis): lease A expires, B acquires the key, A releases late → B's lease is still there; B can release it. Mutation-checked: with the old blind `DEL`, the test fails.
 * `RedisOutageTest`: Redis container stopped by a worker in the middle of a 500-request duplicate stampede → exactly 1 journal entry, 0 failed requests, balances correct, fallback counter increased. Mutation-checked: with the DB claim disabled, the test fails, which shows the database, not Redis, is what guarantees a single effect.
 
+---
+
+## ADR-016: Sweeping Striped Accounts and Simple Settlement Matching
+
+* **Status**: Accepted (closes the two items deferred in feature.md §3.4 and §6.2; builds on ADR-006, ADR-014)
+* **Date**: 2026-12-07
+* **Deciders**: Divyansh Kumar
+
+### Context
+ADR-014 made striped accounts receive-only, so fee money could come in but never go out. The cut line also deferred CSV settlement matching (§6.2): checking an external settlement file against what the ledger booked.
+
+### Decision 1: sweep = one journal entry that drains stripes, under one canonical lock
+`POST /api/v1/accounts/{striped}/sweeps` with `{description, toAccountId, amountMinor}` and an `Idempotency-Key`.
+
+1. Same path as a transfer: ownership of both accounts (404), the DB-first idempotency claim (replay / 422 on a reused key), the outbox event, all in one transaction.
+2. The destination must be a plain account: not the parent (postings on it are forbidden by the V7 trigger) and not a stripe (money would go round in circles). The parent must not be frozen. → 400 / 423.
+3. **Lock every stripe and the destination in one `SELECT ... ORDER BY id FOR UPDATE`, then read balances.** Striped accounts have no balance check, so the sweep itself must not take more than a stripe holds; reading under the lock makes the balances exact. Locking in the global canonical order means a sweep cannot deadlock with a transfer (which locks its own accounts in the same order).
+4. Allocate largest balance first (fewest legs), deterministic tie-break on id. Not enough in total → 422 `InsufficientFunds` with the available amount.
+5. The legs name stripes, so the command skips the router (which, rightly, refuses stripes from clients) and goes straight to the strategy.
+
+**Why an explicit amount and not "sweep everything":** a replay of the same key must describe the same movement; "everything" would mean a different amount on every call, and the fingerprint could not detect a changed request.
+
+**Why lock all stripes, not just the ones used:** which stripes are used depends on balances, and balances can only be trusted under the lock. Locking up to 64 rows briefly is the price; credits keep flowing the moment the sweep commits.
+
+### Decision 2: settlement matching, read-only, against the client's own references
+`POST /api/v1/accounts/{id}/settlement-matches` with a `text/csv` body of `reference,amount_minor` lines (optional header, blank lines ignored). `reference` is the Idempotency-Key the transfer was sent with; `amount_minor` is the signed effect on the account (+ raises its balance). Each line is **MATCHED**, **AMOUNT_MISMATCH** (entry found, amount differs; the ledger amount is returned) or **UNMATCHED** (no entry).
+
+* References are looked up as `ownerClientId:key`, which is what a transfer stores. Every account in a transfer belongs to the caller, so the owner's prefix finds all of them, and one client's keys can never match another client's entries.
+* A striped parent is matched across its stripes.
+* Any malformed line rejects the whole file (400, with the line number); duplicates too, since two lines could both match one entry. Maximum 5,000 lines.
+* Read-only: nothing is stored, so a re-upload is always safe.
+
+### Consequences / deferred
+* No timing windows: a ledger entry *missing* from the file is not reported (that needs a settlement period). Not done.
+* One fixed format, no quoted fields (ponytail note in `SettlementCsv`).
+* A sweep holds up to 64 + 1 row locks for one short transaction; credits to that account wait for it.
+
+### Proof
+* `StripedAccountStressTest.sweepsRacingCredits_neverOverdrawAStripe`: 150 sweeps (250 each) racing 450 credits (100 each) on an 8-stripe account → every credit commits, sweeps fail only with `InsufficientFunds`, no stripe below zero, Σ stripes = credits − sweeps, payout = sweeps, every cached balance = its postings, audit clean, zero `40P01`. Mutation-checked: with the up-front lock replaced by a plain read, the test fails (concurrent sweeps hit stale-version conflicts).
+* `StripedAccountApiTest`: sweep legs are on stripes, balances move once, retry replays (`HIT-IDEMPOTENT`), reused key with another amount → 422; more than the balance → 422; plain source, parent or stripe as destination → 400; other client → 404; missing key → 400.
+* `SettlementMatchApiTest`: the three buckets with signs per side, key scope across clients, admin access, striped parent, bad file → 400. `SettlementCsvTest`: header/BOM/CRLF handling and every rejection.

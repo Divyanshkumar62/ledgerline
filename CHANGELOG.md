@@ -3,6 +3,8 @@
 ## [Unreleased]
 
 ### Added
+- **Sweep out of a striped account (ADR-016):** `POST /api/v1/accounts/{id}/sweeps` (`description`, `toAccountId`, `amountMinor`, `Idempotency-Key` required) moves an explicit amount into a plain account in one journal entry. Every stripe and the destination are locked in canonical order before balances are read, so no stripe is overdrawn and sweeps cannot deadlock with transfers. More than the balance → 422; parent or stripe as destination → 400.
+- **CSV settlement matching (ADR-016):** `POST /api/v1/accounts/{id}/settlement-matches` with a `text/csv` body of `reference,amount_minor` lines returns each line as `MATCHED`, `UNMATCHED` or `AMOUNT_MISMATCH` (with the booked amount). Read-only; a malformed or duplicate line rejects the file with its line number.
 - **Hot-account striping (ADR-014):** `stripeCount` on `POST /api/v1/accounts` splits a receive-only account into 1 to 64 stripes. Transfers are routed to one stripe chosen deterministically from the idempotency key; `GET /accounts/{id}` returns the summed balance and the statement merges the stripes by `seq`. Debits of a striped account and direct use of a stripe are rejected; CHECK constraints and a trigger (migration V7) enforce receive-only in the database.
 - New benchmark scenario `LockingStrategyBenchmark.hotSinkStriping`: many sources paying one sink, unstriped vs 1 (control) / 4 / 8 / 16 stripes.
 

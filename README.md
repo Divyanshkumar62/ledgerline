@@ -50,6 +50,8 @@ Ledger Line models a strict double-entry ledger where money can neither be creat
 | **Multi-Currency (FX)** | Multi-leg entries zero-sum per currency. Cross-currency settlements route exclusively through dedicated internal `FX_CLEARING` accounts with banker's rounding (`HALF_EVEN`). | [`FxTransferApiTest`](src/test/java/com/ledgerline/integration/FxTransferApiTest.java), [`FxMathTest`](src/test/java/com/ledgerline/application/service/FxMathTest.java) |
 | **Stateless API-Key Security** | Constant-time SHA-256 key hashing (plaintext never stored), role-based endpoint segregation (`ROLE_CLIENT`, `ROLE_ADMIN`), and tenant-isolated account access. | [`SecurityApiTest`](src/test/java/com/ledgerline/integration/SecurityApiTest.java) |
 | **Hot-Account Striping** | A receive-only account can be split into N stripes. Transfers are routed to one stripe chosen deterministically from the idempotency key; CHECK constraints and a trigger make receive-only a database guarantee (ADR-014). | [`StripedAccountStressTest`](src/test/java/com/ledgerline/integration/StripedAccountStressTest.java), [`StripedAccountApiTest`](src/test/java/com/ledgerline/integration/StripedAccountApiTest.java) |
+| **Striped-Account Sweep** | Money leaves a striped account only through an idempotent sweep that locks every stripe in canonical order first: no stripe is ever overdrawn, even with sweeps racing credits (ADR-016). | [`StripedAccountStressTest`](src/test/java/com/ledgerline/integration/StripedAccountStressTest.java) |
+| **Settlement Matching** | A `reference,amount_minor` CSV is matched against the account's entries: every line MATCHED, UNMATCHED or AMOUNT_MISMATCH; a malformed file is rejected whole (ADR-016). | [`SettlementMatchApiTest`](src/test/java/com/ledgerline/integration/SettlementMatchApiTest.java) |
 
 ---
 
@@ -200,6 +202,21 @@ curl -X POST http://localhost:8080/api/v1/fx-transfers \
 ```bash
 curl -s -H "Authorization: Bearer $API_KEY" \
   "http://localhost:8080/api/v1/accounts/4b7b293e-2b1d-4071-8e54-521b3394c8e1/postings?limit=50&before=129038"
+```
+
+### 4. Sweep a Striped Account (ADR-016)
+```bash
+curl -X POST http://localhost:8080/api/v1/accounts/$FEES_ACCOUNT/sweeps \
+  -H "Authorization: Bearer $API_KEY" -H "Idempotency-Key: payout-2026-12-07" -H "Content-Type: application/json" \
+  -d '{"description":"daily fee payout","toAccountId":"'$PAYOUT_ACCOUNT'","amountMinor":150000}'
+```
+
+### 5. Match a Settlement File (ADR-016)
+```bash
+# settlement.csv:  reference,amount_minor   (reference = the transfer's Idempotency-Key)
+curl -X POST http://localhost:8080/api/v1/accounts/$ACCOUNT/settlement-matches \
+  -H "Authorization: Bearer $API_KEY" -H "Content-Type: text/csv" --data-binary @settlement.csv
+# → {"matched":41,"unmatched":1,"amountMismatch":2,"lines":[{"line":2,"reference":"ord-1","status":"MATCHED",...}]}
 ```
 
 ---

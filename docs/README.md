@@ -48,7 +48,7 @@
 | Key reuse with a mutated body | `422 Unprocessable Entity` | `IdempotencyDuplicateHammerTest`, `TransferApiIdempotencyTest` | ✅ |
 | Transfer fails, client retries the same key | Retry is a fresh attempt (failure left no record) | `IdempotencyDuplicateHammerTest` | ✅ |
 | Connection lost mid-transfer, incl. lost COMMIT reply | No partial postings; same-key retry replays or executes, never doubles | `ToxiproxyConnectionResetTest` | ✅ |
-| Redis node failure | Fall back to the DB path | Redis fast path deferred (cut line) | 🗓️ |
+| Redis node failure | Fall back to the DB path | `RedisOutageTest` (ADR-015) | ✅ |
 | Kafka broker down for 30s | Transfers keep committing; events buffered in the outbox, all published on recovery | `TransactionalOutboxResilienceTest` | ✅ |
 | Transfer rolls back / replayed | No event written | `OutboxAtomicityTest` | ✅ |
 | DB connection reset under load | Zero partial commits; zero drift (audited) | `ToxiproxyConnectionResetTest` | ✅ |
@@ -59,6 +59,8 @@
 | Client names another client's account | 404; nothing moves | `SecurityApiTest` | ✅ |
 | Cross-currency netting via raw SQL | Rejected by the per-currency trigger | `ZeroSumBalanceInvariantIntegrationTest` | ✅ |
 | Unfreeze while still drifted | 409; stays frozen | `AccountAdminApiTest` | ✅ |
+| Sweeps racing credits on a striped account | No stripe overdrawn; money conserved; zero `40P01` | `StripedAccountStressTest` (ADR-016) | ✅ |
+| Settlement file vs ledger | Every line MATCHED / UNMATCHED / AMOUNT_MISMATCH; bad file → 400 | `SettlementMatchApiTest` (ADR-016) | ✅ |
 
 ---
 
@@ -84,4 +86,5 @@ Latest runs (3–4, with the outbox in every transaction). A was chosen for its 
 * **Messaging**: Apache Kafka via transactional outbox (at-least-once)
 * **Testing**: JUnit 5, AssertJ, Awaitility, Testcontainers 2 (PostgreSQL, Kafka, Toxiproxy), ArchUnit, Checkstyle, k6
 * **Observability**: Actuator, Micrometer + Prometheus, MDC
-* **Planned**: Redis fast path (optional), CSV settlement matching (optional), OpenTelemetry tracing (stretch)
+* **Optional**: Redis idempotency fast path (ADR-015, off by default)
+* **Planned**: OpenTelemetry tracing (stretch)
