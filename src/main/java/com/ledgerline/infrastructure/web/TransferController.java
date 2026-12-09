@@ -3,6 +3,7 @@ package com.ledgerline.infrastructure.web;
 import com.ledgerline.application.dto.FxTransferOutcome;
 import com.ledgerline.application.dto.FxTransferRequest;
 import com.ledgerline.application.dto.FxTransferResponse;
+import com.ledgerline.application.dto.SweepRequest;
 import com.ledgerline.application.dto.TransferOutcome;
 import com.ledgerline.application.dto.TransferRequest;
 import com.ledgerline.application.dto.TransferResponse;
@@ -18,6 +19,7 @@ import org.slf4j.MDC;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
+import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestHeader;
@@ -70,6 +72,18 @@ public class TransferController {
         correlate(idempotencyKey, request.fromAccountId().toString(), request.toAccountId().toString());
         FxTransferOutcome outcome = logged(() -> transferService.executeFxIdempotent(client.clientId(), idempotencyKey, request));
         return respond(outcome.replayed(), outcome.response().transfer().journalEntryId(), outcome.response());
+    }
+
+    /** Move money out of a striped (receive-only) account into a plain one the client owns (ADR-016). */
+    @PostMapping("/accounts/{id}/sweeps")
+    public ResponseEntity<TransferResponse> sweep(
+            @AuthenticationPrincipal ApiClient client,
+            @PathVariable UUID id,
+            @RequestHeader(IDEMPOTENCY_KEY) @NotBlank @Size(max = 128) String idempotencyKey,
+            @Valid @RequestBody SweepRequest request) {
+        correlate(idempotencyKey, id.toString(), request.toAccountId().toString());
+        TransferOutcome outcome = logged(() -> transferService.executeSweepIdempotent(client.clientId(), idempotencyKey, id, request));
+        return respond(outcome.replayed(), outcome.response().journalEntryId(), outcome.response());
     }
 
     private static void correlate(String idempotencyKey, String sources, String targets) {

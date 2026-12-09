@@ -1,6 +1,7 @@
 package com.ledgerline.application.service;
 
 import com.ledgerline.application.dto.FxTransferRequest;
+import com.ledgerline.application.dto.SweepRequest;
 import com.ledgerline.application.dto.TransferLegRequest;
 import com.ledgerline.application.dto.TransferRequest;
 
@@ -9,6 +10,7 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.HexFormat;
 import java.util.Locale;
+import java.util.UUID;
 
 /**
  * SHA-256 of a canonical form of the request, built from parsed fields rather than raw JSON
@@ -23,6 +25,11 @@ final class RequestFingerprint {
     static String of(FxTransferRequest request) {
         return sha256("FX\n" + request.description() + '\n' + request.fromAccountId() + '\n' + request.toAccountId()
                 + '\n' + request.sourceAmountMinor() + '\n' + request.rate().stripTrailingZeros().toPlainString());
+    }
+
+    static String of(UUID stripedAccountId, SweepRequest request) {
+        return sha256("SWEEP\n" + request.description() + '\n' + stripedAccountId + '\n' + request.toAccountId()
+                + '\n' + request.amountMinor());
     }
 
     static String of(TransferRequest request) {

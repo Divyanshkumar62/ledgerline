@@ -3,6 +3,7 @@ package com.ledgerline.application.service;
 import com.ledgerline.application.dto.FxTransferOutcome;
 import com.ledgerline.application.dto.FxTransferRequest;
 import com.ledgerline.application.dto.FxTransferResponse;
+import com.ledgerline.application.dto.SweepRequest;
 import com.ledgerline.application.dto.TransferOutcome;
 import com.ledgerline.application.dto.TransferRequest;
 import com.ledgerline.application.dto.TransferResponse;
@@ -12,7 +13,9 @@ import com.ledgerline.application.strategy.LedgerCommand;
 import com.ledgerline.domain.event.TransferCompleted;
 import com.ledgerline.domain.exception.AccountNotFoundException;
 import com.ledgerline.domain.exception.IdempotencyKeyReusedException;
+import com.ledgerline.domain.exception.InsufficientFundsException;
 import com.ledgerline.domain.exception.InvalidRequestException;
+import com.ledgerline.domain.model.Account;
 import com.ledgerline.domain.model.AccountType;
 import com.ledgerline.domain.model.FxConversion;
 import com.ledgerline.domain.model.IdempotencyRecord;
@@ -33,7 +36,9 @@ import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Comparator;
 import java.util.EnumMap;
 import java.util.HashSet;
 import java.util.List;
@@ -290,9 +295,62 @@ public class TransferService {
         return response;
     }
 
-    /** Must run inside the transaction: the event exists if and only if the transfer committed. */
+    /**
+     * Sweep out of a striped account (ADR-016): {@code amountMinor} leaves the stripes, largest balance first, in one
+     * journal entry, into a plain account the client also owns. Same idempotency, ownership and outbox path as a transfer.
+     */
+    public TransferOutcome executeSweepIdempotent(String clientId, String idempotencyKey, UUID stripedAccountId, SweepRequest request) {
+        Objects.requireNonNull(request, "Sweep request must not be null");
+        return idempotent(clientId, idempotencyKey, RequestFingerprint.of(stripedAccountId, request),
+                List.of(stripedAccountId, request.toAccountId()),
+                (strategy, reference) -> sweep(strategy, stripedAccountId, request, reference));
+    }
+
+    /**
+     * Striped accounts have no balance check (they are receive-only, ADR-014), so a sweep must not take more than a
+     * stripe holds. It locks EVERY stripe and the destination in one statement, in the canonical order every strategy
+     * uses (so it cannot deadlock with a transfer), and only then reads the balances it allocates from. Credits keep
+     * landing on stripes the moment the sweep commits; a concurrent sweep waits for the locks and sees what is left.
+     */
+    private TransferResponse sweep(ConcurrencyStrategy strategy, UUID parentId, SweepRequest request, String reference) {
+        List<UUID> stripes = stripeRouter.sweepableStripes(parentId, request.toAccountId());
+        List<UUID> lockSet = new ArrayList<>(stripes);
+        lockSet.add(request.toAccountId());
+        List<Account> locked = accountRepository.findByIdInOrderByIdAscForUpdate(lockSet);
+
+        List<Account> funded = locked.stream()
+                .filter(a -> !a.getId().equals(request.toAccountId()) && a.getBalance() > 0)
+                .sorted(Comparator.comparingLong(Account::getBalance).reversed().thenComparing(a -> a.getId().toString()))
+                .toList();
+        long available = funded.stream().mapToLong(Account::getBalance).sum();
+        if (available < request.amountMinor()) {
+            throw new InsufficientFundsException(parentId, available, -request.amountMinor());
+        }
+
+        AccountType type = funded.get(0).getType(); // stripes share the parent's type and currency
+        PostingDirection out = type.getNormalBalance().opposite();
+        List<LedgerCommand.Leg> legs = new ArrayList<>();
+        long remaining = request.amountMinor();
+        for (Account stripe : funded) {
+            long take = Math.min(remaining, stripe.getBalance());
+            legs.add(new LedgerCommand.Leg(stripe.getId(), out, take));
+            remaining -= take;
+            if (remaining == 0) {
+                break;
+            }
+        }
+        legs.add(new LedgerCommand.Leg(request.toAccountId(), out.opposite(), request.amountMinor()));
+        // Not routed: the legs name stripes on purpose, which the router (rightly) refuses from clients.
+        return executeAndPublish(strategy, new LedgerCommand(request.description(), funded.get(0).getCurrency(), legs), reference);
+    }
+
     private TransferResponse transferAndPublish(ConcurrencyStrategy strategy, LedgerCommand command, String reference) {
-        TransferResponse response = strategy.executeTransfer(stripeRouter.route(command, reference), reference);
+        return executeAndPublish(strategy, stripeRouter.route(command, reference), reference);
+    }
+
+    /** Must run inside the transaction: the event exists if and only if the transfer committed. */
+    private TransferResponse executeAndPublish(ConcurrencyStrategy strategy, LedgerCommand command, String reference) {
+        TransferResponse response = strategy.executeTransfer(command, reference);
         outboxRepository.append(new TransferCompleted(response.journalEntryId(), response.description(), response.currency(),
                 response.legs().stream()
                         .map(l -> new TransferCompleted.Leg(l.accountId(), l.direction(), l.amountMinor(), l.currency()))

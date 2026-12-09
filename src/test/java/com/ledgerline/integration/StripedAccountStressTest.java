@@ -1,11 +1,13 @@
 package com.ledgerline.integration;
 
 import com.ledgerline.application.dto.AuditReport;
+import com.ledgerline.application.dto.SweepRequest;
 import com.ledgerline.application.dto.TransferOutcome;
 import com.ledgerline.application.service.LedgerAuditService;
 import com.ledgerline.application.strategy.ConcurrencyStrategy;
 import com.ledgerline.application.strategy.ConcurrencyStrategyType;
 import com.ledgerline.application.strategy.LedgerCommand;
+import com.ledgerline.domain.exception.InsufficientFundsException;
 import com.ledgerline.domain.model.Account;
 import com.ledgerline.domain.model.PostingDirection;
 import com.ledgerline.domain.repository.StripeRepository;
@@ -83,6 +85,44 @@ class StripedAccountStressTest extends PostgresIntegrationTest {
         audited.add(sink.getId());
         AuditReport audit = auditService.audit(audited, Instant.now());
         assertThat(audit.discrepancies()).as("audit discrepancies").isEmpty();
+    }
+
+    @Test
+    @DisplayName("ADR-016: 150 sweeps racing 450 credits: no stripe overdrawn, every unit accounted for, no deadlock, no drift")
+    void sweepsRacingCredits_neverOverdrawAStripe() throws Exception {
+        Credentials client = newClient();
+        UUID sink = stripedAccount(STRIPES, client.clientId()).getId();
+        UUID payout = newAccount(client.clientId()).getId();
+        List<UUID> sources = IntStream.range(0, 30).mapToObj(i -> fundedAccount(RICH, client.clientId()).getId()).toList();
+        long sweepAmount = 250L; // > one credit, so a sweep usually has to drain several stripes
+
+        Outcomes out = runConcurrently(POOL_SIZE, 600, i -> {
+            if (i % 4 == 3) {
+                transferService.executeSweepIdempotent(client.clientId(), "sweep-" + i, sink,
+                        new SweepRequest("payout", payout, sweepAmount));
+            } else {
+                transferService.executeIdempotent(client.clientId(), "credit-" + i,
+                        transfer(sources.get(i % sources.size()), sink, AMOUNT));
+            }
+        });
+
+        assertThat(out.deadlocks()).as("deadlocks").isZero();
+        // Only a sweep that found too little may fail; every credit must commit.
+        assertThat(out.failures()).allMatch(InsufficientFundsException.class::isInstance);
+        long credits = 450;
+        long sweeps = out.succeeded() - credits;
+        assertThat(sweeps).as("some sweeps ran").isPositive();
+
+        List<UUID> stripes = stripeRepository.findStripeIds(sink);
+        assertThat(stripes).allSatisfy(s -> assertThat(balanceOf(s)).as("stripe %s", s).isNotNegative());
+        assertThat(stripeRepository.sumStripeBalances(sink)).isEqualTo(credits * AMOUNT - sweeps * sweepAmount);
+        assertThat(balanceOf(payout)).isEqualTo(sweeps * sweepAmount);
+        stripes.forEach(this::assertBalanceMatchesPostings);
+        assertBalanceMatchesPostings(payout);
+
+        List<UUID> audited = new ArrayList<>(stripes);
+        audited.add(payout);
+        assertThat(auditService.audit(audited, Instant.now()).discrepancies()).as("audit discrepancies").isEmpty();
     }
 
     @Test

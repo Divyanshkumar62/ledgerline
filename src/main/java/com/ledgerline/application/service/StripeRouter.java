@@ -71,6 +71,26 @@ public class StripeRouter {
     }
 
     /**
+     * Sweep (ADR-016): the stripes of {@code parentId}, in index order, after checking that {@code parentId} is a
+     * striped parent that is not frozen and that the destination is a plain account (never the parent itself or a
+     * stripe, which would let money go round in circles or land on the parent, where postings are forbidden).
+     */
+    public List<UUID> sweepableStripes(UUID parentId, UUID destinationId) {
+        Map<UUID, StripeLayout> layouts = stripeRepository.findLayouts(List.of(parentId, destinationId));
+        StripeLayout parent = layouts.get(parentId);
+        if (parent == null || parent.isStripe()) {
+            throw new InvalidRequestException("Account " + parentId + " is not a striped account; use /api/v1/transfers");
+        }
+        if (layouts.containsKey(destinationId)) {
+            throw new InvalidRequestException("A sweep must go to a plain account, not to a striped account or a stripe");
+        }
+        if (parent.frozen()) {
+            throw new AccountFrozenException(parentId);
+        }
+        return parent.stripeIds();
+    }
+
+    /**
      * Same reference → same stripe, on every node and after every restart (a name-based UUID is an MD5 of the bytes,
      * unlike {@code Object.hashCode}, which is not guaranteed stable). Uniform enough to spread load evenly.
      * The internal path has no reference, so it picks at random.

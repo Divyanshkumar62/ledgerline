@@ -11,6 +11,7 @@ import java.util.Map;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
@@ -80,6 +81,76 @@ class StripedAccountApiTest extends ApiTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.parentAccountId").value(sink.toString()))
                 .andExpect(jsonPath("$.balance").value(500));
+        getAs("/api/v1/accounts/" + sink, client.bearer()).andExpect(jsonPath("$.balance").value(500));
+    }
+
+    private static String sweepJson(UUID to, long amount) {
+        return "{\"description\":\"fee payout\",\"toAccountId\":\"%s\",\"amountMinor\":%d}".formatted(to, amount);
+    }
+
+    @Test
+    @DisplayName("Sweep (ADR-016): money leaves the stripes in one entry; a retry replays; key reuse with another amount → 422")
+    void sweepMovesMoneyOutOnce() throws Exception {
+        Credentials client = newClient();
+        UUID source = fundedAccountViaApi(client, "USD", 10_000);
+        UUID sink = createStriped(client, 4);
+        UUID payout = createAccount(client, "ASSET", "USD", true);
+        for (int amount = 100; amount <= 600; amount += 100) {
+            postJson("/api/v1/transfers", client.bearer(), "fee-" + UUID.randomUUID(), transferJson(source, sink, amount, "USD"))
+                    .andExpect(status().isCreated());
+        }
+
+        MvcResult swept = postJson("/api/v1/accounts/" + sink + "/sweeps", client.bearer(), "payout-1", sweepJson(payout, 1_500))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.legs[-1].accountId").value(payout.toString()))
+                .andExpect(jsonPath("$.legs[-1].direction").value("DEBIT"))
+                .andExpect(jsonPath("$.legs[-1].amountMinor").value(1_500))
+                .andReturn();
+        List<Map<String, Object>> legs = read(swept, "$.legs");
+        List<UUID> stripes = jdbc.queryForList("SELECT id FROM accounts WHERE parent_account_id = ?", UUID.class, sink);
+        assertThat(legs.subList(0, legs.size() - 1)).allSatisfy(leg -> {
+            assertThat(stripes).contains(UUID.fromString((String) leg.get("accountId")));
+            assertThat(leg.get("direction")).isEqualTo("CREDIT");
+        });
+
+        getAs("/api/v1/accounts/" + sink, client.bearer()).andExpect(jsonPath("$.balance").value(600));
+        getAs("/api/v1/accounts/" + payout, client.bearer()).andExpect(jsonPath("$.balance").value(1_500));
+        assertThat(jdbc.queryForObject("SELECT MIN(balance) FROM accounts WHERE parent_account_id = ?", Long.class, sink))
+                .as("no stripe overdrawn").isNotNegative();
+
+        postJson("/api/v1/accounts/" + sink + "/sweeps", client.bearer(), "payout-1", sweepJson(payout, 1_500))
+                .andExpect(status().isCreated())
+                .andExpect(header().string("X-Cache-Lookup", "HIT-IDEMPOTENT"));
+        postJson("/api/v1/accounts/" + sink + "/sweeps", client.bearer(), "payout-1", sweepJson(payout, 1_400))
+                .andExpect(status().isUnprocessableEntity());
+        getAs("/api/v1/accounts/" + payout, client.bearer()).andExpect(jsonPath("$.balance").value(1_500));
+    }
+
+    @Test
+    @DisplayName("Sweep rules: more than the balance → 422; plain source, parent or stripe as destination → 400; not yours → 404")
+    void sweepRulesAreEnforced() throws Exception {
+        Credentials client = newClient();
+        UUID source = fundedAccountViaApi(client, "USD", 10_000);
+        UUID sink = createStriped(client, 4);
+        UUID payout = createAccount(client, "ASSET", "USD", true);
+        MvcResult paid = postJson("/api/v1/transfers", client.bearer(), "fee-" + UUID.randomUUID(), transferJson(source, sink, 500, "USD"))
+                .andExpect(status().isCreated()).andReturn();
+        UUID stripe = UUID.fromString(read(paid, "$.legs[1].accountId"));
+
+        postJson("/api/v1/accounts/" + sink + "/sweeps", client.bearer(), "s-1", sweepJson(payout, 501))
+                .andExpect(status().isUnprocessableEntity())
+                .andExpect(jsonPath("$.currentBalance").value(500));
+        postJson("/api/v1/accounts/" + source + "/sweeps", client.bearer(), "s-2", sweepJson(payout, 1))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.detail").value(org.hamcrest.Matchers.containsString("is not a striped account")));
+        postJson("/api/v1/accounts/" + sink + "/sweeps", client.bearer(), "s-3", sweepJson(sink, 1))
+                .andExpect(status().isBadRequest());
+        postJson("/api/v1/accounts/" + sink + "/sweeps", client.bearer(), "s-4", sweepJson(stripe, 1))
+                .andExpect(status().isBadRequest());
+        postJson("/api/v1/accounts/" + sink + "/sweeps", newClient().bearer(), "s-5", sweepJson(payout, 1))
+                .andExpect(status().isNotFound());
+        postJson("/api/v1/accounts/" + sink + "/sweeps", client.bearer(), null, sweepJson(payout, 1))
+                .andExpect(status().isBadRequest());
         getAs("/api/v1/accounts/" + sink, client.bearer()).andExpect(jsonPath("$.balance").value(500));
     }
 
